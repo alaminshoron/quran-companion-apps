@@ -15,7 +15,8 @@ import androidx.core.app.NotificationCompat
 
 /**
  * Lightweight foreground media service that holds a partial wake-lock and shows
- * a quiet notification while Quran recitation or Adhan audio is playing in the WebView.
+ * a lock-screen notification with a one-tap Stop/Pause button while Quran recitation
+ * or Adhan audio is playing in the WebView.
  */
 class AudioPlaybackService : Service() {
 
@@ -24,6 +25,8 @@ class AudioPlaybackService : Service() {
         const val NOTIFICATION_ID = 1042
         const val ACTION_START = "art.alaminshoron.quran.ACTION_START_AUDIO"
         const val ACTION_STOP = "art.alaminshoron.quran.ACTION_STOP_AUDIO"
+        const val ACTION_STOP_FROM_NOTIF = "art.alaminshoron.quran.ACTION_STOP_FROM_NOTIF"
+        const val ACTION_WEBVIEW_PAUSE_AUDIO = "art.alaminshoron.quran.ACTION_WEBVIEW_PAUSE_AUDIO"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE = "extra_subtitle"
     }
@@ -39,6 +42,16 @@ class AudioPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_STOP_FROM_NOTIF -> {
+                val pauseIntent = Intent(ACTION_WEBVIEW_PAUSE_AUDIO).apply {
+                    setPackage(packageName)
+                }
+                sendBroadcast(pauseIntent)
+                releaseWakeLock()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -95,14 +108,26 @@ class AudioPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val stopIntent = Intent(this, AudioPlaybackService::class.java).apply {
+            action = ACTION_STOP_FROM_NOTIF
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
             .setContentText(subtitle)
             .setContentIntent(contentPi)
+            .addAction(android.R.drawable.ic_media_pause, "Pause / Stop", stopPi)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setSilent(true)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .build()
     }
 
@@ -112,7 +137,6 @@ class AudioPlaybackService : Service() {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AlQuranShoron::RecitationLock")
         }
         if (wakeLock?.isHeld == false) {
-            // 2-hour safety ceiling
             wakeLock?.acquire(2 * 60 * 60 * 1000L)
         }
     }

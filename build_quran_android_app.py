@@ -78,8 +78,8 @@ android {
         applicationId = "art.alaminshoron.quran"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.1.0"
+        versionCode = 4
+        versionName = "2.2.0"
     }
 
     lint {
@@ -136,6 +136,7 @@ ANDROID_MANIFEST_XML = """<?xml version="1.0" encoding="utf-8"?>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-feature
         android:name="android.hardware.sensor.compass"
@@ -181,6 +182,16 @@ ANDROID_MANIFEST_XML = """<?xml version="1.0" encoding="utf-8"?>
         <receiver
             android:name=".PrayerAlarmReceiver"
             android:exported="false" />
+
+        <!-- Re-schedules Dhaka prayer alerts automatically after phone reboot or app update -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
 """
@@ -301,12 +312,12 @@ MAIN_ACTIVITY_KT = r'''package art.alaminshoron.quran
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.hardware.Sensor
@@ -315,7 +326,6 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -336,21 +346,17 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.concurrent.Executors
 import kotlin.math.abs
 
 /**
- * MainActivity for Al-Quran (https://quran.alaminshoron.art/)
+ * MainActivity for Al-Quran (https://quran.alaminshoron.art/) — v2.2.0
  *
- * Bridges the redesigned web studio with native Android capabilities:
+ * Bridges the web studio with native Android capabilities:
  *  - Dynamic Studio Dark / Gallery Light / Warm Sepia system bar theming
  *  - Real-time magnetometer/rotation-vector Qibla compass rotation
- *  - Foreground playback service so Surah recitation & Adhan keep playing when screen sleeps
- *  - Local Dhaka prayer notification scheduling from /prayers
- *  - Offline cache fallback and intuitive Android back-button navigation
+ *  - Foreground playback service with lock-screen Pause/Stop control
+ *  - Local Dhaka prayer notification scheduling (today + tomorrow + reboot safe)
+ *  - Smart Android back-button navigation synced with the Home hub
  */
 class MainActivity : AppCompatActivity(), SensorEventListener {
 
@@ -373,12 +379,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private var lastBackPressedMs: Long = 0L
     private var pendingOpenTab: String? = null
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private var audioControlReceiverRegistered = false
+
+    private val audioControlReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioPlaybackService.ACTION_WEBVIEW_PAUSE_AUDIO) {
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "document.querySelectorAll('audio').forEach(function(a){ try { a.pause(); } catch(e){} });",
+                        null
+                    )
+                }
+            }
+        }
+    }
 
     private val requestNotificationPerm =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) {
-                scheduleDhakaPrayerNotifications()
+                PrayerScheduler.scheduleAsync(applicationContext)
             }
         }
 
@@ -401,6 +420,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
 
         createNotificationChannels()
+        registerAudioControlReceiver()
         configureSwipeRefresh()
         configureWebView()
         configureBackHandler()
@@ -412,6 +432,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         maybeRequestNotificationPermissionAndSchedule()
+    }
+
+    private fun registerAudioControlReceiver() {
+        if (audioControlReceiverRegistered) return
+        val filter = IntentFilter(AudioPlaybackService.ACTION_WEBVIEW_PAUSE_AUDIO)
+        ContextCompat.registerReceiver(
+            this,
+            audioControlReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        audioControlReceiverRegistered = true
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -444,8 +476,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onDestroy() {
         sensorManager.unregisterListener(this)
+        if (audioControlReceiverRegistered) {
+            try {
+                unregisterReceiver(audioControlReceiver)
+            } catch (_: Exception) {
+            }
+            audioControlReceiverRegistered = false
+        }
         stopAudioService()
-        ioExecutor.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }
@@ -457,7 +495,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             updateCacheMode()
             webView.reload()
         }
-        // Only enable pull-to-refresh when WebView is scrolled to the very top
         webView.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             swipeRefresh.isEnabled = scrollY == 0
         }
@@ -475,7 +512,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         settings.builtInZoomControls = true
         settings.displayZoomControls = false
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        settings.userAgentString = "${settings.userAgentString} AlQuranShoronApp/2.1"
+        settings.userAgentString = "${settings.userAgentString} AlQuranShoronApp/2.2"
 
         updateCacheMode()
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
@@ -501,7 +538,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 if (host.equals(ALLOWED_HOST, ignoreCase = true)) {
                     return false
                 }
-                // Open external links (portfolio, WhatsApp, etc.) in external browser
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, uri))
                 } catch (_: Exception) {
@@ -567,12 +603,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         webView.evaluateJavascript(js, null)
     }
 
-    /**
-     * Injects lightweight, non-invasive hooks into quran.alaminshoron.art:
-     *  1. Syncs Studio Dark / Gallery Light / Warm Sepia system bars whenever data-theme changes.
-     *  2. Starts/stops Android foreground playback service whenever any <audio> plays/stops.
-     *  3. Registers a live compass handler so the Qibla needle rotates with the phone's sensor.
-     */
     private fun injectNativeHooks() {
         val hookScript = """
             (function() {
@@ -622,7 +652,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 a.addEventListener('ended', notifyAudioState);
               });
 
-              // Live Hardware Qibla Compass Handler
               window.__shoronUpdateCompass = function(phoneAzimuthDeg) {
                 var needle = document.getElementById('qibla-needle');
                 var badge = document.getElementById('qibla-deg-badge');
@@ -678,10 +707,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * Smart Back Navigation:
+     * Smart Back Navigation (v2.2.0):
      *  1. Close Tafsir or Quick-Jump modals if open.
-     *  2. If on Mushaf/Prayers/Names/Learn tab, return to the Read tab.
-     *  3. Otherwise require a double-back tap to exit cleanly.
+     *  2. If not on the Home tab (`view-home`), return cleanly to Home.
+     *  3. On Home, require a double-back tap to exit cleanly.
      */
     private fun configureBackHandler() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -697,6 +726,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                       if (sm && !sm.classList.contains('hidden')) {
                         document.getElementById('close-search-btn')?.click();
                         return 'handled';
+                      }
+                      var homeView = document.getElementById('view-home');
+                      if (homeView) {
+                        if (homeView.classList.contains('hidden')) {
+                          document.querySelector('.nav-tab[data-tab="home"]')?.click();
+                          return 'handled';
+                        }
+                        return 'exit';
                       }
                       var readView = document.getElementById('view-read');
                       if (readView && readView.classList.contains('hidden')) {
@@ -731,7 +768,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         })
     }
 
-    // ---------- Hardware Qibla Compass Sensor ----------
     override fun onSensorChanged(event: SensorEvent?) {
         if (event == null || event.sensor.type != Sensor.TYPE_ROTATION_VECTOR) return
         val rotMatrix = FloatArray(9)
@@ -740,7 +776,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         SensorManager.getOrientation(rotMatrix, orientation)
 
         val rawDeg = ((Math.toDegrees(orientation[0].toDouble()) + 360.0) % 360.0).toFloat()
-        // Smooth circular interpolation to avoid needle jitter
         var delta = rawDeg - smoothedAzimuthDeg
         if (delta > 180f) delta -= 360f
         if (delta < -180f) delta += 360f
@@ -761,7 +796,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // No-op
     }
 
-    // ---------- System Bar Theme Sync ----------
     private fun applySystemBarTheme(theme: String) {
         val (bgHex, lightIcons) = when (theme) {
             "light" -> Pair("#f6f4ef", true)
@@ -779,7 +813,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         insetsController.isAppearanceLightNavigationBars = lightIcons
     }
 
-    // ---------- Background Audio Foreground Service Control ----------
     private fun startAudioService(title: String, subtitle: String) {
         val intent = Intent(this, AudioPlaybackService::class.java).apply {
             action = AudioPlaybackService.ACTION_START
@@ -789,7 +822,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         try {
             ContextCompat.startForegroundService(this, intent)
         } catch (_: Exception) {
-            // Gracefully ignore if OS blocks background foreground-service start
         }
     }
 
@@ -803,7 +835,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // ---------- Dhaka Prayer Notification Scheduler (/prayers) ----------
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -825,53 +856,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (granted) {
-                scheduleDhakaPrayerNotifications()
+                PrayerScheduler.scheduleAsync(applicationContext)
             } else {
                 requestNotificationPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         } else {
-            scheduleDhakaPrayerNotifications()
+            PrayerScheduler.scheduleAsync(applicationContext)
         }
     }
 
-    private fun scheduleDhakaPrayerNotifications() {
-        ioExecutor.execute {
-            try {
-                val conn = URL("${BASE_URL}prayers").openConnection() as HttpURLConnection
-                conn.connectTimeout = 8000
-                conn.readTimeout = 8000
-                if (conn.responseCode != 200) return@execute
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val json = JSONObject(body)
-                val todayArr = json.optJSONArray("today") ?: return@execute
-                val nowMs = System.currentTimeMillis()
-                val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-
-                for (i in 0 until todayArr.length()) {
-                    val item = todayArr.optJSONObject(i) ?: continue
-                    val name = item.optString("name", "")
-                    val atSec = item.optDouble("at", 0.0)
-                    val triggerMs = (atSec * 1000.0).toLong()
-                    if (name.isBlank() || triggerMs <= nowMs + 15_000L) continue
-
-                    val alarmIntent = Intent(this, PrayerAlarmReceiver::class.java).apply {
-                        putExtra(PrayerAlarmReceiver.EXTRA_PRAYER_NAME, name)
-                    }
-                    val pi = PendingIntent.getBroadcast(
-                        this,
-                        200 + i,
-                        alarmIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                    alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
-                }
-            } catch (_: Exception) {
-                // Silent fallback if offline at startup
-            }
-        }
-    }
-
-    // ---------- JavaScript <-> Android Bridge ----------
     inner class AndroidBridge {
         @JavascriptInterface
         fun onThemeChanged(theme: String) {
@@ -914,7 +907,8 @@ import androidx.core.app.NotificationCompat
 
 /**
  * Lightweight foreground media service that holds a partial wake-lock and shows
- * a quiet notification while Quran recitation or Adhan audio is playing in the WebView.
+ * a lock-screen notification with a one-tap Stop/Pause button while Quran recitation
+ * or Adhan audio is playing in the WebView.
  */
 class AudioPlaybackService : Service() {
 
@@ -923,6 +917,8 @@ class AudioPlaybackService : Service() {
         const val NOTIFICATION_ID = 1042
         const val ACTION_START = "art.alaminshoron.quran.ACTION_START_AUDIO"
         const val ACTION_STOP = "art.alaminshoron.quran.ACTION_STOP_AUDIO"
+        const val ACTION_STOP_FROM_NOTIF = "art.alaminshoron.quran.ACTION_STOP_FROM_NOTIF"
+        const val ACTION_WEBVIEW_PAUSE_AUDIO = "art.alaminshoron.quran.ACTION_WEBVIEW_PAUSE_AUDIO"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE = "extra_subtitle"
     }
@@ -938,6 +934,16 @@ class AudioPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_STOP_FROM_NOTIF -> {
+                val pauseIntent = Intent(ACTION_WEBVIEW_PAUSE_AUDIO).apply {
+                    setPackage(packageName)
+                }
+                sendBroadcast(pauseIntent)
+                releaseWakeLock()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -994,14 +1000,26 @@ class AudioPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val stopIntent = Intent(this, AudioPlaybackService::class.java).apply {
+            action = ACTION_STOP_FROM_NOTIF
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
             .setContentText(subtitle)
             .setContentIntent(contentPi)
+            .addAction(android.R.drawable.ic_media_pause, "Pause / Stop", stopPi)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setSilent(true)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .build()
     }
 
@@ -1011,7 +1029,6 @@ class AudioPlaybackService : Service() {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AlQuranShoron::RecitationLock")
         }
         if (wakeLock?.isHeld == false) {
-            // 2-hour safety ceiling
             wakeLock?.acquire(2 * 60 * 60 * 1000L)
         }
     }
@@ -1088,6 +1105,111 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
 }
 """
 
+PRAYER_SCHEDULER_KT = """package art.alaminshoron.quran
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+
+/**
+ * Fetches and caches Dhaka prayer times (today + tomorrow) from quran.alaminshoron.art/prayers
+ * and schedules local AlarmManager alerts so Fajr/Dhuhr never miss across midnight or reboots.
+ */
+object PrayerScheduler {
+
+    private const val PREFS_NAME = "dhaka_prayer_cache"
+    private const val KEY_JSON = "prayers_json"
+    private val executor = Executors.newSingleThreadExecutor()
+
+    fun scheduleAsync(context: Context) {
+        val appCtx = context.applicationContext
+        executor.execute {
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            var jsonBody: String? = null
+
+            try {
+                val conn = URL("${MainActivity.BASE_URL}prayers").openConnection() as HttpURLConnection
+                conn.connectTimeout = 8000
+                conn.readTimeout = 8000
+                if (conn.responseCode == 200) {
+                    jsonBody = conn.inputStream.bufferedReader().use { it.readText() }
+                    prefs.edit().putString(KEY_JSON, jsonBody).apply()
+                }
+            } catch (_: Exception) {
+                // Fall back to last cached schedule when offline
+            }
+
+            if (jsonBody.isNullOrBlank()) {
+                jsonBody = prefs.getString(KEY_JSON, null)
+            }
+            if (jsonBody.isNullOrBlank()) return@execute
+
+            try {
+                val json = JSONObject(jsonBody)
+                val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                val nowMs = System.currentTimeMillis()
+                scheduleArray(appCtx, alarmManager, json.optJSONArray("today"), 200, nowMs)
+                scheduleArray(appCtx, alarmManager, json.optJSONArray("tomorrow"), 300, nowMs)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun scheduleArray(
+        context: Context,
+        alarmManager: AlarmManager,
+        arr: JSONArray?,
+        baseReqCode: Int,
+        nowMs: Long
+    ) {
+        if (arr == null) return
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val name = item.optString("name", "")
+            val atSec = item.optDouble("at", 0.0)
+            val triggerMs = (atSec * 1000.0).toLong()
+            if (name.isBlank() || triggerMs <= nowMs + 15_000L) continue
+
+            val alarmIntent = Intent(context, PrayerAlarmReceiver::class.java).apply {
+                putExtra(PrayerAlarmReceiver.EXTRA_PRAYER_NAME, name)
+            }
+            val pi = PendingIntent.getBroadcast(
+                context,
+                baseReqCode + i,
+                alarmIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+        }
+    }
+}
+"""
+
+BOOT_RECEIVER_KT = """package art.alaminshoron.quran
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+
+/**
+ * Restores scheduled Dhaka prayer notifications after phone reboot or app update.
+ */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            PrayerScheduler.scheduleAsync(context.applicationContext)
+        }
+    }
+}
+"""
+
 
 # ---------------------------------------------------------------------------
 # 4. GENERATOR ENGINE
@@ -1142,6 +1264,8 @@ def generate_project(out_dir: Path, icons_dir: Path | None = None) -> None:
         f"{pkg_dir}/MainActivity.kt": MAIN_ACTIVITY_KT,
         f"{pkg_dir}/AudioPlaybackService.kt": AUDIO_PLAYBACK_SERVICE_KT,
         f"{pkg_dir}/PrayerAlarmReceiver.kt": PRAYER_ALARM_RECEIVER_KT,
+        f"{pkg_dir}/PrayerScheduler.kt": PRAYER_SCHEDULER_KT,
+        f"{pkg_dir}/BootReceiver.kt": BOOT_RECEIVER_KT,
     }
 
     if icons_dir is None:
